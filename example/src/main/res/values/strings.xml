@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Albus Android Example</string>
+    <string name="unread_label">Unread messages: %1$d</string>
+    <string name="btn_open_messenger">Open Messenger</string>
+    <string name="btn_deep_link">Open Conversation Deep Link</string>
+    <string name="btn_identify">Identify Customer</string>
+    <string name="btn_logout">Log Out</string>
+    <string name="btn_refresh_unread">Refresh Unread Count</string>
+    <string name="hint_sso_token">Server-signed ssoToken JWT</string>
+    <string name="hint_conversation_id">Conversation ID (e.g. conv_123)</string>
+</resources>
