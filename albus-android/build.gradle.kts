@@ -6,8 +6,10 @@ plugins {
     `maven-publish`
 }
 
-group = property("GROUP") as String
-version = property("VERSION_NAME") as String
+group = (findProperty("group") as? String)?.takeIf { it.isNotBlank() }
+    ?: (property("GROUP") as String)
+version = (findProperty("version") as? String)?.takeIf { it.isNotBlank() && it != "unspecified" }
+    ?: (property("VERSION_NAME") as String)
 
 android {
     namespace = "app.usealbus.android"

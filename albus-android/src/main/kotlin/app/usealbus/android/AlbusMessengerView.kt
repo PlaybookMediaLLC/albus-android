@@ -25,8 +25,9 @@ class AlbusMessengerView @JvmOverloads constructor(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var controller: AlbusController = Albus.controller
-    private var openExternalUrl: (String) -> Unit = { url -> AlbusWebView.openExternalUrl(context, url) }
+    private var openExternalUrl: (String) -> Unit = defaultExternalUrlHandler(Albus.controller)
     private var webView: WebView? = null
+    private var activeChromeClient: AlbusWebChromeClient? = null
     private var snapshotSub: AlbusSubscription? = null
     private var loadedUrl: String? = null
     private var configuredOrigin: String? = null
@@ -41,8 +42,12 @@ class AlbusMessengerView @JvmOverloads constructor(
         onOpenExternalUrl: ((String) -> Unit)? = null,
     ) {
         detachSubscriptions()
+        val controllerChanged = this.controller !== controller
+        if (controllerChanged) {
+            tearDownWebViewOnly()
+        }
         this.controller = controller
-        this.openExternalUrl = onOpenExternalUrl ?: { url -> AlbusWebView.openExternalUrl(context, url) }
+        this.openExternalUrl = onOpenExternalUrl ?: defaultExternalUrlHandler(controller)
         destroyed = false
         if (isAttachedToWindow) {
             subscribeAndSync()
@@ -72,6 +77,13 @@ class AlbusMessengerView @JvmOverloads constructor(
     fun destroy() {
         destroyWebView()
     }
+
+    private fun defaultExternalUrlHandler(targetController: AlbusController): (String) -> Unit =
+        if (targetController === Albus.controller) {
+            { url -> Albus.openExternalUrl(context, url) }
+        } else {
+            { url -> AlbusWebView.openExternalUrl(context, url) }
+        }
 
     private fun subscribeAndSync() {
         detachSubscriptions()
@@ -106,31 +118,36 @@ class AlbusMessengerView @JvmOverloads constructor(
         }
         tearDownWebViewOnly()
 
+        val delegateExternal: (String) -> Unit = { url -> openExternalUrl(url) }
+        val chromeClient = AlbusWebChromeClient(origin, delegateExternal, mainHandler)
         val created = WebView(context).apply {
             layoutParams = LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             AlbusWebView.configureHardenedSettings(settings)
-            webViewClient = AlbusWebViewClient(origin, openExternalUrl)
-            webChromeClient = AlbusWebChromeClient(origin, openExternalUrl)
+            webViewClient = AlbusWebViewClient(origin, delegateExternal)
+            webChromeClient = chromeClient
         }
 
+        val isWebViewDestroyed: () -> Boolean = { destroyed || webView !== created }
         val jsBridge = AlbusJavascriptInterface(
             webViewRef = WeakReference(created),
             controller = controller,
+            isDestroyed = isWebViewDestroyed,
             mainHandler = mainHandler,
         )
         created.addJavascriptInterface(jsBridge, AlbusWebView.JAVASCRIPT_INTERFACE_NAME)
 
         addView(created)
         webView = created
+        activeChromeClient = chromeClient
         configuredOrigin = origin
         loadedUrl = null
         controller.attachWebView(
             AlbusWebView.createMainThreadHost(
                 webView = created,
-                isDestroyed = { destroyed || webView !== created },
+                isDestroyed = isWebViewDestroyed,
                 mainHandler = mainHandler,
             ),
         )
@@ -143,6 +160,8 @@ class AlbusMessengerView @JvmOverloads constructor(
     }
 
     private fun tearDownWebViewOnly() {
+        activeChromeClient?.disposeActivePopups()
+        activeChromeClient = null
         val existing = webView ?: return
         webView = null
         configuredOrigin = null

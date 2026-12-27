@@ -3,16 +3,17 @@ package app.usealbus.core
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.time.format.DateTimeParseException
+import java.text.ParsePosition
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToLong
 
 /** HTTP error returned by the Albus/Quills widget public API. */
@@ -95,13 +96,19 @@ class HttpUrlConnectionTransport(
 
     companion object {
         const val DEFAULT_TIMEOUT_MS: Int = 10_000
+        const val MAX_RESPONSE_BYTES: Int = 1_048_576
 
-        private fun readStreamUtf8(stream: InputStream): String {
+        internal fun readStreamUtf8(stream: InputStream, maxBytes: Int = MAX_RESPONSE_BYTES): String {
             val buffer = ByteArrayOutputStream()
             val chunk = ByteArray(4096)
+            var total = 0
             while (true) {
                 val read = stream.read(chunk)
                 if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("Albus: HTTP response body exceeded maximum size of $maxBytes bytes")
+                }
                 buffer.write(chunk, 0, read)
             }
             return buffer.toString(StandardCharsets.UTF_8.name())
@@ -412,14 +419,27 @@ class AlbusApiClient(
             return (dateMs - nowMs).coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
         }
 
-        private fun parseHttpDateMillis(value: String): Long? =
-            try {
-                ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME)
-                    .toInstant()
-                    .toEpochMilli()
-            } catch (_: DateTimeParseException) {
-                null
+        private val HTTP_DATE_PATTERNS = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        )
+
+        private fun parseHttpDateMillis(value: String): Long? {
+            val gmt = TimeZone.getTimeZone("GMT")
+            for (pattern in HTTP_DATE_PATTERNS) {
+                val format = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = gmt
+                    isLenient = false
+                }
+                val pos = ParsePosition(0)
+                val parsed = format.parse(value, pos)
+                if (parsed != null && pos.index == value.length) {
+                    return parsed.time
+                }
             }
+            return null
+        }
 
         private fun extractSlugFromConfig(data: Map<String, Any?>?): String? {
             if (data == null) return null

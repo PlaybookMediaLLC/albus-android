@@ -45,6 +45,7 @@ class AlbusController(
     private var pushRecord: AlbusStoredPushRecord? = null
     private var workspaceSlug: String? = null
     private var slugDeferred: Deferred<String?>? = null
+    private var sessionGeneration: Long = 0L
 
     fun configure(
         configuration: AlbusConfiguration,
@@ -85,6 +86,7 @@ class AlbusController(
             session = null
             pushRecord = null
             workspaceSlug = null
+            sessionGeneration += 1L
             commands.reset()
             slugDeferred = coroutineScope.async {
                 val slug = nextApi.fetchWorkspaceSlug()
@@ -109,7 +111,14 @@ class AlbusController(
      * Never sign `ssoToken` on-device; always mint it on your backend using your widget secret.
      */
     suspend fun identify(ssoToken: String): AlbusIdentifyResult {
-        val (currentApi, currentStore) = requireConfigured()
+        val (currentApi, currentStore, capturedGen) = synchronized(stateLock) {
+            val a = api
+            val s = store
+            check(a != null && s != null) {
+                "Albus: call configure(AlbusConfiguration(instanceUrl, workspace)) first"
+            }
+            Triple(a, s, sessionGeneration)
+        }
         val trimmed = ssoToken.trim()
         if (trimmed.isEmpty()) {
             val error = "ssoToken is required"
@@ -120,13 +129,22 @@ class AlbusController(
         var mergedAnonymous = false
         var newSession: AlbusStoredSession? = null
         var failureMessage: String? = null
+        var invalidated = false
 
         sessionMutex.withLock {
+            if (!isCurrentGeneration(currentApi, capturedGen)) {
+                invalidated = true
+                return@withLock
+            }
             val existing = synchronized(stateLock) { session } ?: currentStore.loadSession()
             val previousToken = if (existing != null && !existing.identified) existing.token else null
             mergedAnonymous = previousToken != null
             try {
                 val res = currentApi.identify(trimmed, previousToken)
+                if (!isCurrentGeneration(currentApi, capturedGen)) {
+                    invalidated = true
+                    return@withLock
+                }
                 val identified = AlbusStoredSession(
                     token = res.token,
                     identified = true,
@@ -146,14 +164,29 @@ class AlbusController(
                         )
                     }
                 }
-                synchronized(stateLock) {
-                    session = identified
-                    if (cachedPush != null) pushRecord = cachedPush
+                val committed = synchronized(stateLock) {
+                    if (api === currentApi && sessionGeneration == capturedGen) {
+                        session = identified
+                        if (cachedPush != null) pushRecord = cachedPush
+                        true
+                    } else {
+                        false
+                    }
                 }
-                newSession = identified
+                if (committed) {
+                    newSession = identified
+                } else {
+                    currentStore.clearSession()
+                    invalidated = true
+                }
             } catch (e: Throwable) {
                 failureMessage = e.message ?: "Identify failed"
             }
+        }
+
+        if (invalidated) {
+            val msg = "Session changed during identify"
+            return AlbusIdentifyResult(success = false, user = null, error = msg)
         }
 
         val identifiedSession = newSession
@@ -165,13 +198,18 @@ class AlbusController(
             return result
         }
 
-        commands.sendIfReady(
-            AlbusNativeCommand.Session(
-                token = identifiedSession.token,
-                user = identifiedSession.user,
-                includeUser = identifiedSession.user != null,
-            ),
-        )
+        val shouldInject = synchronized(stateLock) {
+            api === currentApi && session === identifiedSession && sessionGeneration == capturedGen
+        }
+        if (shouldInject) {
+            commands.sendIfReady(
+                AlbusNativeCommand.Session(
+                    token = identifiedSession.token,
+                    user = identifiedSession.user,
+                    includeUser = identifiedSession.user != null,
+                ),
+            )
+        }
         debugLog("identified customer", mapOf("mergedAnonymous" to mergedAnonymous))
         emitEvent(
             AlbusEvent.Identify(
@@ -198,6 +236,11 @@ class AlbusController(
     /** Unregisters push device, revokes session, clears storage and pending queue, and resets unread. */
     suspend fun logout() {
         val (currentApi, currentStore) = requireConfigured()
+        // Advance generation immediately so any in-flight syncSessionToWebView()/identify()
+        // cannot persist or re-inject a stale session token once it finishes network I/O.
+        synchronized(stateLock) {
+            sessionGeneration += 1L
+        }
         val wasVisible: Boolean
 
         sessionMutex.withLock {
@@ -217,6 +260,7 @@ class AlbusController(
                 visible = false
                 mountedUrl = null
                 activeConversationId = null
+                sessionGeneration += 1L
                 prevVisible
             }
         }
@@ -279,27 +323,32 @@ class AlbusController(
 
     /** Fetches the latest unread count, automatically recovering expired anonymous sessions on 401. */
     suspend fun getUnreadCount(): Int {
-        val (currentApi, currentStore) = synchronized(stateLock) {
+        val (currentApi, currentStore, capturedGen) = synchronized(stateLock) {
             val a = api
             val s = store
             if (a == null || s == null) return unreadCount
-            a to s
+            Triple(a, s, sessionGeneration)
         }
 
         var expiredIdentified = false
         var fetchedCount: Int? = null
 
         sessionMutex.withLock {
+            if (!isCurrentGeneration(currentApi, capturedGen)) return@withLock
             val active = synchronized(stateLock) { session } ?: currentStore.loadSession()
             if (active == null) {
-                synchronized(stateLock) { session = null }
+                synchronized(stateLock) {
+                    if (api === currentApi && sessionGeneration == capturedGen) session = null
+                }
                 return@withLock
             }
             try {
                 val count = currentApi.getUnreadCount(active.token)
+                if (!isCurrentGeneration(currentApi, capturedGen)) return@withLock
                 synchronized(stateLock) { session = active }
                 fetchedCount = count
             } catch (error: Throwable) {
+                if (!isCurrentGeneration(currentApi, capturedGen)) return@withLock
                 if (!isUnauthorized(error)) {
                     synchronized(stateLock) { session = active }
                     return@withLock
@@ -311,22 +360,30 @@ class AlbusController(
                     return@withLock
                 }
                 try {
-                    val fresh = ensureActiveSessionLocked(currentApi, currentStore, current = null).first
+                    val fresh = ensureActiveSessionLocked(
+                        currentApi = currentApi,
+                        currentStore = currentStore,
+                        current = null,
+                        canCommit = { isCurrentGeneration(currentApi, capturedGen) },
+                    )?.first ?: return@withLock
                     val count = currentApi.getUnreadCount(fresh.token)
+                    if (!isCurrentGeneration(currentApi, capturedGen)) return@withLock
                     synchronized(stateLock) { session = fresh }
                     fetchedCount = count
                 } catch (_: Throwable) {
-                    synchronized(stateLock) { session = null }
+                    if (isCurrentGeneration(currentApi, capturedGen)) {
+                        synchronized(stateLock) { session = null }
+                    }
                 }
             }
         }
 
-        if (expiredIdentified) {
+        if (expiredIdentified && isCurrentGeneration(currentApi, capturedGen)) {
             emitSessionExpired()
             notifySnapshot()
             return synchronized(stateLock) { unreadCount }
         }
-        if (fetchedCount != null) {
+        if (fetchedCount != null && isCurrentGeneration(currentApi, capturedGen)) {
             setUnread(fetchedCount!!)
             return fetchedCount!!
         }
@@ -371,7 +428,14 @@ class AlbusController(
         provider: AlbusPushProvider = AlbusPushProvider.FCM,
         environment: AlbusPushEnvironment = AlbusPushEnvironment.PRODUCTION,
     ): AlbusPushRegistrationResult {
-        val (currentApi, currentStore) = requireConfigured()
+        val (currentApi, currentStore, capturedGen) = synchronized(stateLock) {
+            val a = api
+            val s = store
+            check(a != null && s != null) {
+                "Albus: call configure(AlbusConfiguration(instanceUrl, workspace)) first"
+            }
+            Triple(a, s, sessionGeneration)
+        }
         val trimmedToken = token.trim()
         require(trimmedToken.isNotEmpty()) { "Albus: push token must be a non-empty string" }
         val trimmedAppId = appId.trim()
@@ -389,8 +453,16 @@ class AlbusController(
         var result: AlbusPushRegistrationResult? = null
 
         sessionMutex.withLock {
+            if (!isCurrentGeneration(currentApi, capturedGen)) {
+                throw IllegalStateException("Session changed during push registration")
+            }
             val existing = synchronized(stateLock) { session }
-            val (activeSession, _) = ensureActiveSessionLocked(currentApi, currentStore, existing)
+            val (activeSession, _) = ensureActiveSessionLocked(
+                currentApi = currentApi,
+                currentStore = currentStore,
+                current = existing,
+                canCommit = { isCurrentGeneration(currentApi, capturedGen) },
+            ) ?: throw IllegalStateException("Session changed during push registration")
             try {
                 val res = currentApi.registerPushDevice(
                     token = activeSession.token,
@@ -399,6 +471,9 @@ class AlbusController(
                     provider = provider,
                     environment = environment,
                 )
+                if (!isCurrentGeneration(currentApi, capturedGen)) {
+                    throw IllegalStateException("Session changed during push registration")
+                }
                 synchronized(stateLock) {
                     session = activeSession
                     pushRecord = record
@@ -406,11 +481,16 @@ class AlbusController(
                 result = res
             } catch (error: Throwable) {
                 if (!isUnauthorized(error)) {
-                    synchronized(stateLock) {
-                        session = activeSession
-                        pushRecord = record
+                    if (isCurrentGeneration(currentApi, capturedGen)) {
+                        synchronized(stateLock) {
+                            session = activeSession
+                            pushRecord = record
+                        }
                     }
                     throw error
+                }
+                if (!isCurrentGeneration(currentApi, capturedGen)) {
+                    throw IllegalStateException("Session changed during push registration")
                 }
                 currentStore.clearSession()
                 if (activeSession.identified) {
@@ -421,7 +501,12 @@ class AlbusController(
                     expiredIdentified = true
                     return@withLock
                 }
-                val (freshSession, _) = ensureActiveSessionLocked(currentApi, currentStore, current = null)
+                val (freshSession, _) = ensureActiveSessionLocked(
+                    currentApi = currentApi,
+                    currentStore = currentStore,
+                    current = null,
+                    canCommit = { isCurrentGeneration(currentApi, capturedGen) },
+                ) ?: throw IllegalStateException("Session changed during push registration")
                 val res = currentApi.registerPushDevice(
                     token = freshSession.token,
                     deviceToken = trimmedToken,
@@ -429,6 +514,9 @@ class AlbusController(
                     provider = provider,
                     environment = environment,
                 )
+                if (!isCurrentGeneration(currentApi, capturedGen)) {
+                    throw IllegalStateException("Session changed during push registration")
+                }
                 synchronized(stateLock) {
                     session = freshSession
                     pushRecord = record
@@ -639,7 +727,7 @@ class AlbusController(
             }
             "navigate" -> {
                 val url = event.data["url"] as? String
-                if (!url.isNullOrEmpty()) {
+                if (!url.isNullOrEmpty() && AlbusApiClient.extractNormalizedOrigin(url) != null) {
                     emitEvent(AlbusEvent.Navigate(url))
                     val handler = synchronized(stateLock) { onOpenExternalUrl }
                     handler?.invoke(url)
@@ -649,23 +737,45 @@ class AlbusController(
     }
 
     internal suspend fun syncSessionToWebView() {
-        val (currentApi, currentStore) = synchronized(stateLock) {
+        val (currentApi, currentStore, capturedGen) = synchronized(stateLock) {
             val a = api
             val s = store
             if (a == null || s == null) return
-            a to s
+            Triple(a, s, sessionGeneration)
         }
+        if (!commands.isReady()) return
         try {
-            val (activeSession, minted) = sessionMutex.withLock {
+            val ensured = sessionMutex.withLock {
+                if (!isCurrentGeneration(currentApi, capturedGen) || !commands.isReady()) {
+                    return@withLock null
+                }
                 val existing = synchronized(stateLock) { session }
-                val res = ensureActiveSessionLocked(currentApi, currentStore, existing)
-                synchronized(stateLock) { session = res.first }
+                val res = ensureActiveSessionLocked(
+                    currentApi = currentApi,
+                    currentStore = currentStore,
+                    current = existing,
+                    canCommit = { isCurrentGeneration(currentApi, capturedGen) },
+                ) ?: return@withLock null
+                val committed = synchronized(stateLock) {
+                    if (api === currentApi && sessionGeneration == capturedGen) {
+                        session = res.first
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!committed) return@withLock null
                 res
-            }
+            } ?: return
+
+            val (activeSession, minted) = ensured
             if (minted) debugLog("minted anonymous session")
             notifySnapshot()
 
-            val (curLocale, curTheme, curMeta, curOpen) = synchronized(stateLock) {
+            val syncParams = synchronized(stateLock) {
+                if (api !== currentApi || session !== activeSession || sessionGeneration != capturedGen) {
+                    return
+                }
                 SyncParams(
                     locale = locale,
                     theme = theme,
@@ -673,20 +783,28 @@ class AlbusController(
                     presentOptions = presentOptions,
                 )
             }
-            commands.clearPending()
-            commands.send(
+            if (!commands.isReady()) return
+
+            val batch = ArrayList<AlbusNativeCommand>(5)
+            batch.add(
                 AlbusNativeCommand.Session(
                     token = activeSession.token,
                     user = activeSession.user,
                     includeUser = activeSession.identified && activeSession.user != null,
                 ),
             )
-            curLocale?.let { commands.send(AlbusNativeCommand.Locale(it)) }
-            curTheme?.let { commands.send(AlbusNativeCommand.Theme(it)) }
-            curMeta?.let { commands.send(AlbusNativeCommand.Metadata(it)) }
-            curOpen?.let { commands.send(AlbusNativeCommand.Open(it)) }
-            commands.flush()
+            syncParams.locale?.let { batch.add(AlbusNativeCommand.Locale(it)) }
+            syncParams.theme?.let { batch.add(AlbusNativeCommand.Theme(it)) }
+            syncParams.metadata?.let { batch.add(AlbusNativeCommand.Metadata(it)) }
+            syncParams.presentOptions?.let { batch.add(AlbusNativeCommand.Open(it)) }
+
+            val stillValid = synchronized(stateLock) {
+                api === currentApi && session === activeSession && sessionGeneration == capturedGen
+            }
+            if (!stillValid) return
+            commands.replaceAndSendIfReady(batch)
         } catch (error: Throwable) {
+            if (!isCurrentGeneration(currentApi, capturedGen)) return
             emitEvent(
                 AlbusEvent.Error(
                     AlbusError(
@@ -699,8 +817,14 @@ class AlbusController(
     }
 
     private suspend fun handleSessionExpired() {
-        val currentStore = synchronized(stateLock) { store } ?: return
+        val (currentApi, currentStore, capturedGen) = synchronized(stateLock) {
+            val a = api
+            val s = store
+            if (a == null || s == null) return
+            Triple(a, s, sessionGeneration)
+        }
         val wasIdentified = sessionMutex.withLock {
+            if (!isCurrentGeneration(currentApi, capturedGen)) return
             val identified = synchronized(stateLock) {
                 val prev = session?.identified == true
                 session = null
@@ -721,11 +845,13 @@ class AlbusController(
         currentApi: AlbusApiClient,
         currentStore: AlbusSessionStore,
         current: AlbusStoredSession?,
-    ): Pair<AlbusStoredSession, Boolean> {
+        canCommit: () -> Boolean = { true },
+    ): Pair<AlbusStoredSession, Boolean>? {
         if (current != null) return current to false
         val loaded = currentStore.loadSession()
         if (loaded != null) return loaded to false
         val token = currentApi.mintAnonymousSession()
+        if (!canCommit()) return null
         val minted = AlbusStoredSession(
             token = token,
             identified = false,
@@ -735,6 +861,9 @@ class AlbusController(
         currentStore.saveSession(minted)
         return minted to true
     }
+
+    private fun isCurrentGeneration(expectedApi: AlbusApiClient, expectedGen: Long): Boolean =
+        synchronized(stateLock) { api === expectedApi && sessionGeneration == expectedGen }
 
     private fun requireConfigured(): Pair<AlbusApiClient, AlbusSessionStore> =
         synchronized(stateLock) {

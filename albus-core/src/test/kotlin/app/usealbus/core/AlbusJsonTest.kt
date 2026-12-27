@@ -25,6 +25,14 @@ class AlbusJsonTest {
         assertTrue(encoded.contains("\\u2029"))
         assertTrue(encoded.contains("\\u0001"))
 
+        val scriptSafe = AlbusJson.encode(mapOf("html" to "</script><img src=x>"))
+        assertTrue(scriptSafe.contains("\\u003c/script\\u003e"))
+        assertTrue(!scriptSafe.contains("<"))
+        assertTrue(!scriptSafe.contains(">"))
+        @Suppress("UNCHECKED_CAST")
+        val decodedHtml = AlbusJson.parse(scriptSafe) as Map<String, Any?>
+        assertEquals("</script><img src=x>", decodedHtml["html"])
+
         @Suppress("UNCHECKED_CAST")
         val decoded = AlbusJson.parse(encoded) as Map<String, Any?>
         assertEquals(input["str"], decoded["str"])

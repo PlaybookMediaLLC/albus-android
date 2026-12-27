@@ -18,6 +18,12 @@ class AlbusMessengerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val initialSnapshot = Albus.controller.getSnapshot()
+        if (!initialSnapshot.configured || !initialSnapshot.visible) {
+            finish()
+            return
+        }
+
         val view = AlbusMessengerView(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -51,10 +57,6 @@ class AlbusMessengerActivity : AppCompatActivity() {
                     if (!isFinishing) finish()
                 }
             }
-        }
-
-        if (!Albus.controller.getSnapshot().configured || !Albus.controller.getSnapshot().visible) {
-            finish()
         }
     }
 

@@ -108,6 +108,8 @@ object AlbusJson {
                 '\n' -> sb.append("\\n")
                 '\r' -> sb.append("\\r")
                 '\t' -> sb.append("\\t")
+                '<' -> sb.append("\\u003c")
+                '>' -> sb.append("\\u003e")
                 '\u2028' -> sb.append("\\u2028")
                 '\u2029' -> sb.append("\\u2029")
                 else -> {

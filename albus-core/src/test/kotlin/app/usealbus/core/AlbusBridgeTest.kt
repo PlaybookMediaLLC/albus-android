@@ -133,6 +133,21 @@ class AlbusBridgeTest {
         assertFalse(queue.isReady())
         queue.sendIfReady(AlbusNativeCommand.Close)
         assertEquals(2, sent.size)
+
+        // markReady with a detached WebView must NOT mark ready
+        queue.markReady()
+        assertFalse(queue.isReady())
+        assertFalse(queue.replaceAndSendIfReady(listOf(AlbusNativeCommand.Session("wgs_stale"))))
+        assertEquals(2, sent.size)
+
+        // Re-attaching later must NOT flush anything from replaceAndSendIfReady while detached
+        queue.attach(host)
+        queue.markReady()
+        queue.flush()
+        assertEquals(2, sent.size)
+        assertTrue(queue.replaceAndSendIfReady(listOf(AlbusNativeCommand.Session("wgs_fresh"))))
+        assertEquals(3, sent.size)
+        assertTrue(sent[2].contains("wgs_fresh"))
     }
 
     @Suppress("UNCHECKED_CAST")

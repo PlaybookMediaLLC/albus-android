@@ -1,7 +1,8 @@
 package app.usealbus.core
 
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -13,9 +14,10 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.time.Instant
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AlbusControllerTest {
@@ -39,6 +41,8 @@ class AlbusControllerTest {
         var failFirstUnreadWith401: Boolean = false,
         var failFirstPushWith401: Boolean = false,
         var configGate: CompletableDeferred<Unit>? = null,
+        var anonymousGate: CompletableDeferred<Unit>? = null,
+        var anonymousStarted: CompletableDeferred<Unit>? = null,
     ) : AlbusHttpTransport {
         val calls = ArrayList<RecordedCall>()
         private var anonCounter = 0
@@ -59,6 +63,8 @@ class AlbusControllerTest {
                     )
                 }
                 request.method == "POST" && request.url.endsWith("/anonymous-session") -> {
+                    anonymousStarted?.complete(Unit)
+                    anonymousGate?.await()
                     if (anonymousStatus != 200) {
                         val hdrs = if (anonymousRetryAfter != null) mapOf("Retry-After" to anonymousRetryAfter!!) else emptyMap()
                         AlbusHttpResponse(anonymousStatus, hdrs, """{"message":"Rate limited"}""")
@@ -289,9 +295,10 @@ class AlbusControllerTest {
 
         // Advance past 30s backoff + test HTTP-date Retry-After
         now += 31_000L
-        rlNet.anonymousRetryAfter = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-            Instant.ofEpochMilli(now + 10_000L).atOffset(ZoneOffset.UTC),
-        )
+        val rfc1123 = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT")
+        }
+        rlNet.anonymousRetryAfter = rfc1123.format(Date(now + 10_000L))
         assertThrows(AlbusApiException::class.java) {
             kotlinx.coroutines.runBlocking { rlSdk.setPushToken("tok-rl-3", appId = "com.acme.android") }
         }
@@ -452,6 +459,14 @@ class AlbusControllerTest {
         assertEquals(listOf(4), unreadUpdates)
 
         sdk.handleWebViewMessage(
+            """{"type":"navigate","data":{"url":"javascript:alert(1)"}}""",
+            "$origin/api/quills-public/acme/widget/native",
+        )
+        sdk.handleWebViewMessage(
+            """{"type":"navigate","data":{"url":"file:///etc/passwd"}}""",
+            "$origin/api/quills-public/acme/widget/native",
+        )
+        sdk.handleWebViewMessage(
             """{"type":"navigate","data":{"url":"https://docs.acme.test/guide"}}""",
             "$origin/api/quills-public/acme/widget/native",
         )
@@ -560,5 +575,44 @@ class AlbusControllerTest {
         }
         scope.advanceUntilIdle()
         assertTrue(cbLogoutCalled)
+    }
+
+    @Test
+    fun `logout racing with in flight syncSessionToWebView never persists or re injects stale token`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val storage = InMemoryAlbusStorage()
+        val transport = MockTransport(anonymousStarted = started, anonymousGate = gate)
+        val sdk = AlbusController(transport = transport, coroutineScope = scope)
+        sdk.configure(
+            AlbusConfiguration(instanceUrl = origin, workspace = "acme"),
+            storage = storage,
+        )
+
+        val injected = ArrayList<String>()
+        sdk.present(AlbusPresentOptions(view = AlbusView.MESSAGES))
+        sdk.attachWebView { injected.add(it) }
+        // Triggers syncSessionToWebView() -> suspends in mintAnonymousSession()
+        sdk.handleWebViewMessage(
+            """{"type":"ready","data":{}}""",
+            "$origin/api/quills-public/acme/widget/native",
+        )
+        scope.advanceUntilIdle()
+        assertTrue(started.isCompleted)
+
+        // User logs out while anonymous session mint is still in flight
+        val logoutJob = scope.launch { sdk.logout() }
+        scope.advanceUntilIdle()
+
+        // Now complete the in-flight mintAnonymousSession response
+        gate.complete(Unit)
+        scope.advanceUntilIdle()
+        logoutJob.join()
+
+        assertNull(sdk.getSnapshot().session)
+        assertNull(storage.getItem(AlbusSessionStore.sessionStorageKey(origin, "acme")))
+        assertFalse(injected.any { it.contains("wgs_anon_1") })
     }
 }

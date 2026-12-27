@@ -145,7 +145,10 @@ data class AlbusStoredSession(
     val identified: Boolean,
     val user: AlbusUser? = null,
     val savedAt: Long,
-)
+) {
+    override fun toString(): String =
+        "AlbusStoredSession(token=[REDACTED], identified=$identified, user=$user, savedAt=$savedAt)"
+}
 
 /** Persisted push device registration metadata. */
 data class AlbusStoredPushRecord(
@@ -153,7 +156,10 @@ data class AlbusStoredPushRecord(
     val provider: AlbusPushProvider = AlbusPushProvider.FCM,
     val appId: String,
     val environment: AlbusPushEnvironment = AlbusPushEnvironment.PRODUCTION,
-)
+) {
+    override fun toString(): String =
+        "AlbusStoredPushRecord(token=[REDACTED], provider=$provider, appId=$appId, environment=$environment)"
+}
 
 /** Handle returned when subscribing to SDK events or snapshots. */
 fun interface AlbusSubscription {

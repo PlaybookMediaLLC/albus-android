@@ -167,7 +167,9 @@ class WebViewCommandQueue {
 
     fun markReady() {
         synchronized(lock) {
-            ready = true
+            if (webView != null) {
+                ready = true
+            }
         }
     }
 
@@ -203,6 +205,22 @@ class WebViewCommandQueue {
             }
         }
         host?.evaluateJavaScript(AlbusBridge.buildNativeCommandScript(command))
+    }
+
+    /**
+     * Atomically clears any pending commands and dispatches [commandsToSend] only if a WebView is
+     * currently attached and ready. Never buffers commands when detached or not ready.
+     */
+    fun replaceAndSendIfReady(commandsToSend: List<AlbusNativeCommand>): Boolean {
+        val host = synchronized(lock) {
+            pending.clear()
+            val currentHost = webView
+            if (currentHost != null && ready) currentHost else null
+        } ?: return false
+        for (command in commandsToSend) {
+            host.evaluateJavaScript(AlbusBridge.buildNativeCommandScript(command))
+        }
+        return true
     }
 
     /** Flushes all buffered commands if a WebView is attached and ready. */

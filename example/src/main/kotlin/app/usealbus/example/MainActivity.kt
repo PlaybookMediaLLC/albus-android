@@ -7,11 +7,9 @@ import android.widget.EditText
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import app.usealbus.android.Albus
-import app.usealbus.core.AlbusConfiguration
 import app.usealbus.core.AlbusEvent
 import app.usealbus.core.AlbusPresentOptions
 import app.usealbus.core.AlbusSubscription
-import app.usealbus.core.AlbusTheme
 import app.usealbus.core.AlbusView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,16 +38,8 @@ class MainActivity : AppCompatActivity() {
         val conversationInput = findViewById<EditText>(R.id.conversationIdInput)
         val ssoTokenInput = findViewById<EditText>(R.id.ssoTokenInput)
 
-        // Replace with your real Albus / Quills instance URL and workspace slug.
-        Albus.configure(
-            context = applicationContext,
-            configuration = AlbusConfiguration(
-                instanceUrl = "https://support.example.com",
-                workspace = "acme",
-                theme = AlbusTheme.AUTO,
-                debug = true,
-            ),
-        )
+        // Albus.configure(...) runs once in ExampleApplication.onCreate() so Activity
+        // recreations keep the active session and background FCM callbacks work immediately.
 
         updateUnreadBadge(0)
         unreadSub = Albus.onUnreadCountChange { count ->

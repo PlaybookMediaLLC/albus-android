@@ -3,14 +3,18 @@ package app.usealbus.core
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.time.Instant
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 class AlbusApiClientTest {
     @Test
@@ -69,15 +73,38 @@ class AlbusApiClientTest {
         assertEquals(30_000L, AlbusApiClient.parseRetryAfterMs("30", now))
         assertEquals(300_000L, AlbusApiClient.parseRetryAfterMs("9999", now))
 
-        val futureDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-            Instant.ofEpochMilli(now + 45_000L).atOffset(ZoneOffset.UTC),
-        )
+        val rfc1123 = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT")
+        }
+        val futureDate = rfc1123.format(Date(now + 45_000L))
         assertEquals(45_000L, AlbusApiClient.parseRetryAfterMs(futureDate, now))
 
-        val farFutureDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-            Instant.ofEpochMilli(now + 900_000L).atOffset(ZoneOffset.UTC),
-        )
+        val farFutureDate = rfc1123.format(Date(now + 900_000L))
         assertEquals(300_000L, AlbusApiClient.parseRetryAfterMs(farFutureDate, now))
+
+        val rfc850 = SimpleDateFormat("EEEE, dd-MMM-yy HH:mm:ss zzz", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT")
+        }
+        assertEquals(20_000L, AlbusApiClient.parseRetryAfterMs(rfc850.format(Date(now + 20_000L)), now))
+
+        val asctime = SimpleDateFormat("EEE MMM d HH:mm:ss yyyy", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("GMT")
+        }
+        assertEquals(15_000L, AlbusApiClient.parseRetryAfterMs(asctime.format(Date(now + 15_000L)), now))
+
+        assertNull(AlbusApiClient.parseRetryAfterMs("not-a-date", now))
+        assertNull(AlbusApiClient.parseRetryAfterMs("$futureDate extra", now))
+    }
+
+    @Test
+    fun `HttpUrlConnectionTransport caps response body reads at 1 MiB`() {
+        val exactLimit = ByteArray(1024) { 'a'.code.toByte() }
+        assertEquals(1024, HttpUrlConnectionTransport.readStreamUtf8(ByteArrayInputStream(exactLimit), maxBytes = 1024).length)
+
+        val oversized = ByteArray(1025) { 'a'.code.toByte() }
+        assertThrows(IOException::class.java) {
+            HttpUrlConnectionTransport.readStreamUtf8(ByteArrayInputStream(oversized), maxBytes = 1024)
+        }
     }
 
     @Test

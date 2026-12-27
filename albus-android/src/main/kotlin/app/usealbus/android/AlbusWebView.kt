@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -20,22 +21,27 @@ import app.usealbus.core.AlbusController
 import app.usealbus.core.AlbusWebViewHost
 import app.usealbus.core.NavigationDecision
 import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * JavaScript bridge registered under `window.QuillsAndroid` matching `/widget/native`.
  *
  * `@JavascriptInterface` methods execute on Chromium's background JavaBridge thread, so this
- * adapter posts to the Android main thread to read `webView.url` safely before invoking
- * [AlbusController.handleWebViewMessage] (which fails closed on missing or mismatched origins).
+ * adapter posts to the Android main thread to check [isDestroyed] and read `webView.url` safely
+ * before invoking [AlbusController.handleWebViewMessage] (which fails closed on missing or
+ * mismatched origins).
  */
 class AlbusJavascriptInterface(
     private val webViewRef: WeakReference<WebView>,
     private val controller: AlbusController,
+    private val isDestroyed: () -> Boolean = { false },
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) {
     @JavascriptInterface
     fun postMessage(payload: String) {
         mainHandler.post {
+            if (isDestroyed()) return@post
             val currentUrl = webViewRef.get()?.url
             controller.handleWebViewMessage(payload, currentUrl)
         }
@@ -47,8 +53,16 @@ class AlbusWebViewClient(
     private val instanceOrigin: String,
     private val onOpenExternalUrl: (String) -> Unit,
 ) : WebViewClient() {
-    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-        val url = request.url?.toString() ?: return true
+    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+        handleNavigation(request.url?.toString())
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+        handleNavigation(url)
+
+    internal fun handleNavigation(url: String?): Boolean {
+        if (url.isNullOrBlank()) return true
         return when (AlbusBridge.classifyWebViewNavigation(url, instanceOrigin)) {
             NavigationDecision.ALLOW -> false
             NavigationDecision.EXTERNAL -> {
@@ -62,12 +76,16 @@ class AlbusWebViewClient(
 
 /**
  * Hardened [WebChromeClient] routing `window.open` / `target="_blank"` popups to the OS browser
- * while blocking unsafe URL schemes and `about:blank`.
+ * while blocking unsafe URL schemes, preventing popup WebView leaks, and enforcing a bounded
+ * cleanup timeout.
  */
 class AlbusWebChromeClient(
     private val instanceOrigin: String,
     private val onOpenExternalUrl: (String) -> Unit,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : WebChromeClient() {
+    private val activePopups = CopyOnWriteArraySet<() -> Unit>()
+
     override fun onCreateWindow(
         view: WebView,
         isDialog: Boolean,
@@ -77,23 +95,64 @@ class AlbusWebChromeClient(
         val transport = resultMsg?.obj as? WebView.WebViewTransport
         if (transport != null) {
             val ephemeral = WebView(view.context).apply {
-                settings.javaScriptEnabled = false
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        popupView: WebView,
-                        request: WebResourceRequest,
-                    ): Boolean {
-                        val targetUrl = request.url?.toString()
-                        if (AlbusWebView.shouldAllowPopupUrl(targetUrl, instanceOrigin)) {
-                            onOpenExternalUrl(targetUrl!!)
+                AlbusWebView.configureEphemeralPopupSettings(settings)
+            }
+            val disposed = AtomicBoolean(false)
+            var timeoutRunnable: Runnable? = null
+            lateinit var dispose: () -> Unit
+            dispose = {
+                if (disposed.compareAndSet(false, true)) {
+                    timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    activePopups.remove(dispose)
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        runCatching { ephemeral.stopLoading() }
+                    }
+                    mainHandler.post {
+                        runCatching {
+                            ephemeral.stopLoading()
+                            ephemeral.webViewClient = WebViewClient()
+                            ephemeral.webChromeClient = null
+                            ephemeral.destroy()
                         }
-                        popupView.destroy()
-                        return true
                     }
                 }
             }
+
+            fun handleTarget(targetUrl: String?): Boolean {
+                if (AlbusWebView.shouldAllowPopupUrl(targetUrl, instanceOrigin)) {
+                    onOpenExternalUrl(targetUrl!!)
+                }
+                dispose()
+                return true
+            }
+
+            ephemeral.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    popupView: WebView,
+                    request: WebResourceRequest,
+                ): Boolean = handleTarget(request.url?.toString())
+
+                @Deprecated("Deprecated in Java")
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(popupView: WebView, url: String): Boolean =
+                    handleTarget(url)
+
+                override fun onPageStarted(popupView: WebView, url: String?, favicon: Bitmap?) {
+                    runCatching { popupView.stopLoading() }
+                    handleTarget(url)
+                }
+            }
+            ephemeral.webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(window: WebView?) {
+                    dispose()
+                }
+            }
+
+            activePopups.add(dispose)
+            val fallbackTimeout = Runnable { dispose() }
+            timeoutRunnable = fallbackTimeout
+            mainHandler.postDelayed(fallbackTimeout, POPUP_CLEANUP_TIMEOUT_MS)
+
             transport.webView = ephemeral
             resultMsg.sendToTarget()
             return true
@@ -105,6 +164,17 @@ class AlbusWebChromeClient(
             return true
         }
         return false
+    }
+
+    /** Tears down any in-flight ephemeral popup WebViews immediately. */
+    fun disposeActivePopups() {
+        for (dispose in activePopups) {
+            dispose()
+        }
+    }
+
+    companion object {
+        const val POPUP_CLEANUP_TIMEOUT_MS: Long = 5_000L
     }
 }
 
@@ -128,6 +198,20 @@ object AlbusWebView {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = false
+        settings.databaseEnabled = false
+    }
+
+    /** Configures strictly locked-down settings on ephemeral popup transport WebViews. */
+    fun configureEphemeralPopupSettings(settings: WebSettings) {
+        settings.javaScriptEnabled = false
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        @Suppress("DEPRECATION")
+        run {
+            settings.allowFileAccessFromFileURLs = false
+            settings.allowUniversalAccessFromFileURLs = false
+        }
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.databaseEnabled = false
     }
 

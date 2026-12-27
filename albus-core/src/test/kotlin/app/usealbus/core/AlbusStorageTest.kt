@@ -86,4 +86,24 @@ class AlbusStorageTest {
         storage.setItem(store.pushKey, "{corrupted")
         assertNull(store.loadPush())
     }
+
+    @Test
+    fun `redacts tokens in stored session and push record toString`() {
+        val session = AlbusStoredSession(
+            token = "wgs_super_secret_token",
+            identified = true,
+            user = AlbusUser("u1", "Ada", "ada@acme.test"),
+            savedAt = 1234L,
+        )
+        val push = AlbusStoredPushRecord(
+            token = "fcm_super_secret_token",
+            provider = AlbusPushProvider.FCM,
+            appId = "com.acme.android",
+            environment = AlbusPushEnvironment.PRODUCTION,
+        )
+        assertEquals(false, session.toString().contains("wgs_super_secret_token"))
+        assertEquals(true, session.toString().contains("[REDACTED]"))
+        assertEquals(false, push.toString().contains("fcm_super_secret_token"))
+        assertEquals(true, push.toString().contains("[REDACTED]"))
+    }
 }

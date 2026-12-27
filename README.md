@@ -32,7 +32,7 @@ dependencyResolutionManagement {
 }
 
 dependencies {
-    implementation("com.github.PlaybookMediaLLC:albus-android:0.1.0")
+    implementation("com.github.PlaybookMediaLLC.albus-android:albus-android:0.1.0")
 }
 ```
 
